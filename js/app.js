@@ -519,9 +519,19 @@
     return url.toString();
   }
 
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 9000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function cloudPullProject(silent = false) {
     if (!state.cloud.webAppUrl) return false;
-    const resp = await fetch(buildGasUrl({ action: 'get' }), { cache: 'no-store' });
+    const resp = await fetchWithTimeout(buildGasUrl({ action: 'get' }), { cache: 'no-store' });
     const data = await resp.json();
     if (!data.ok) throw new Error(data.error || 'Ошибка чтения из таблицы');
     if (data.exists && data.project) {
@@ -562,7 +572,7 @@
     state.cloud.status = 'saving';
     updateCloudBadge();
     try {
-      const resp = await fetch(state.cloud.webAppUrl, {
+      const resp = await fetchWithTimeout(state.cloud.webAppUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
@@ -573,7 +583,7 @@
           secret: state.cloud.secret || '',
           project: serializeProject(state.project, false)
         })
-      });
+      }, 12000);
       const data = await resp.json();
       if (data.conflict) {
         state.cloud.status = 'conflict';
@@ -714,6 +724,30 @@
     }
   }
 
+  function backgroundCloudInitSync() {
+    if (!state.cloud.webAppUrl) return;
+    (async () => {
+      try {
+        if (state.cloud.lastRev > 0) {
+          const resp = await fetchWithTimeout(buildGasUrl({ action: 'meta' }), { cache: 'no-store' });
+          const meta = await resp.json();
+          if (meta.ok && meta.exists && Number(meta.rev) > state.cloud.lastRev) {
+            await cloudPullProject(true);
+            toast(`Загружено обновление из облака (${meta.editor || 'напарник'}, v${meta.rev})`, 'info');
+          } else if (meta.ok) {
+            state.cloud.status = 'synced';
+            updateCloudBadge();
+          }
+        } else {
+          await cloudPullProject(true);
+        }
+      } catch (_) {
+        state.cloud.status = 'error';
+        updateCloudBadge();
+      }
+    })();
+  }
+
   async function initProjectData() {
     loadCloudConfig();
 
@@ -735,21 +769,7 @@
       }
     }
 
-    // 2. Try Google Sheets Cloud if configured
-    if (state.cloud.webAppUrl) {
-      try {
-        const pulled = await cloudPullProject(true);
-        if (pulled) {
-          saveDailyLocalBackup(false);
-          return;
-        }
-      } catch (_) {
-        state.cloud.status = 'error';
-        updateCloudBadge();
-      }
-    }
-
-    // 3. Check localStorage
+    // 2. Render immediately from localStorage (0 ms), then sync Google Sheets in background
     const cached = localStorage.getItem(STORAGE_KEY);
     if (cached) {
       try {
@@ -759,22 +779,19 @@
         pushHistory();
         updateSyncBadge();
         saveDailyLocalBackup(false);
+        backgroundCloudInitSync();
         return;
       } catch (_) {
         localStorage.removeItem(STORAGE_KEY);
       }
     }
 
-    // 4. Fetch ./data/project.json
+    // 3. Otherwise render immediately from ./data/project.json, then sync Google Sheets in background
     try {
       const repoJson = await fetchRepoProject();
       if (repoJson?.sync?.webAppUrl && !state.cloud.webAppUrl) {
         state.cloud.webAppUrl = String(repoJson.sync.webAppUrl).trim();
         saveCloudConfig();
-        try {
-          const pulled = await cloudPullProject(true);
-          if (pulled) return;
-        } catch (_) {}
       }
       state.project = normalizeProject(repoJson);
       state.activeTab = state.project.walls[0]?.id || 'overview';
@@ -782,12 +799,14 @@
       pushHistory();
       updateSyncBadge();
       saveDailyLocalBackup(false);
+      backgroundCloudInitSync();
     } catch (err) {
       state.project = normalizeProject(DEFAULT_PROJECT);
       state.activeTab = state.project.walls[0]?.id || 'overview';
       state.syncSource = 'Локальный шаблон';
       pushHistory();
       updateSyncBadge();
+      backgroundCloudInitSync();
       if (window.location.protocol === 'file:') {
         toast('Открыто по file:// — использована стартовая конфигурация', 'info');
       } else {
