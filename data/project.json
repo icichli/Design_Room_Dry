@@ -2,6 +2,9 @@
   "projectName": "Ремонт комнаты",
   "version": "1.0",
   "units": "mm",
+  "sync": {
+    "webAppUrl": "https://script.google.com/macros/s/AKfycbztYxZIoN3jbPLoemkieAETQZyM7KnDpDX0KFvDj2aBzdOPt8sBqJKS16EgC95snyeF2A/exec"
+  },
   "walls": [
     {
       "id": "wall-1",

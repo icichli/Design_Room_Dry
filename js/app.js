@@ -6,7 +6,10 @@
      ======================================================================== */
   const STORAGE_KEY = 'electrocad_project_v1';
   const THEME_KEY = 'electrocad_theme_v1';
+  const CLOUD_KEY = 'electrocad_cloud_v1';
+  const BACKUPS_KEY = 'electrocad_daily_backups_v1';
   const DATA_URL = './data/project.json';
+  const DEFAULT_CLOUD_URL = 'https://script.google.com/macros/s/AKfycbztYxZIoN3jbPLoemkieAETQZyM7KnDpDX0KFvDj2aBzdOPt8sBqJKS16EgC95snyeF2A/exec';
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   const DEFAULT_PROJECT = {
@@ -60,10 +63,21 @@
     history: [],
     historyIndex: -1,
     interaction: null, // active drag/pan/resize/draw
+    pendingPlacement: null, // tap/aim preview before placing on pointerup
     routeDraft: null, // { points: [{x,y}], cursor: {x,y} }
+    fineSnap: false, // 1mm precision toggle for touchscreens
     spacePressed: false,
     shiftPressed: false,
-    lastCursorWorld: null
+    lastCursorWorld: null,
+    cloud: {
+      webAppUrl: '',
+      editor: 'Я',
+      secret: '',
+      autoSync: true,
+      lastRev: 0,
+      status: 'disconnected', // 'disconnected' | 'synced' | 'saving' | 'conflict' | 'error'
+      conflictInfo: null
+    }
   };
 
   /* ========================================================================
@@ -81,6 +95,8 @@
     inputImportJson: document.getElementById('input-import-json'),
     btnRefreshRepo: document.getElementById('btn-refresh-repo'),
     btnCopyLink: document.getElementById('btn-copy-link'),
+    btnCloudSync: document.getElementById('btn-cloud-sync'),
+    cloudBtnLabel: document.getElementById('cloud-btn-label'),
     btnPrint: document.getElementById('btn-print'),
 
     leftToolbar: document.getElementById('left-toolbar'),
@@ -102,7 +118,14 @@
 
     hudToolHint: document.getElementById('hud-tool-hint'),
     hudCoords: document.getElementById('hud-coords'),
+    btnSnapToggle: document.getElementById('btn-snap-toggle'),
+    btnPlaceCenter: document.getElementById('btn-place-center'),
     btnWallSettings: document.getElementById('btn-wall-settings'),
+    btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
+    routeTouchHud: document.getElementById('route-touch-hud'),
+    routeTouchInfo: document.getElementById('route-touch-info'),
+    btnRouteFinish: document.getElementById('btn-route-finish'),
+    btnRouteCancel: document.getElementById('btn-route-cancel'),
 
     svgHost: document.getElementById('svg-host'),
     cadSvg: document.getElementById('cad-svg'),
@@ -389,6 +412,208 @@
   function commitChange(historyPush = true) {
     if (historyPush) pushHistory();
     saveToLocalStorage('Локальные правки');
+    saveDailyLocalBackup(false);
+    scheduleCloudPush();
+  }
+
+  /* ========================================================================
+     DAILY LOCAL BACKUPS & GOOGLE SHEETS CLOUD SYNC
+     ======================================================================== */
+  function loadCloudConfig() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CLOUD_KEY) || '{}');
+      state.cloud.webAppUrl = raw.webAppUrl !== undefined
+        ? String(raw.webAppUrl || '').trim()
+        : DEFAULT_CLOUD_URL;
+      state.cloud.editor = String(raw.editor || 'Я');
+      state.cloud.secret = String(raw.secret || '');
+      state.cloud.autoSync = raw.autoSync !== false;
+      state.cloud.lastRev = Number(raw.lastRev) || 0;
+    } catch (_) {
+      state.cloud.webAppUrl = DEFAULT_CLOUD_URL;
+    }
+    updateCloudBadge();
+  }
+
+  function saveCloudConfig() {
+    try {
+      localStorage.setItem(CLOUD_KEY, JSON.stringify({
+        webAppUrl: state.cloud.webAppUrl,
+        editor: state.cloud.editor,
+        secret: state.cloud.secret,
+        autoSync: state.cloud.autoSync,
+        lastRev: state.cloud.lastRev
+      }));
+    } catch (_) {}
+  }
+
+  function updateCloudBadge() {
+    if (!dom.btnCloudSync) return;
+    dom.btnCloudSync.classList.remove('cloud-ok', 'cloud-warn');
+    if (!state.cloud.webAppUrl) {
+      dom.cloudBtnLabel.textContent = 'Облако / Бэкапы';
+      return;
+    }
+    if (state.cloud.status === 'saving') {
+      dom.cloudBtnLabel.textContent = 'Сохранение...';
+    } else if (state.cloud.status === 'conflict') {
+      dom.cloudBtnLabel.textContent = 'Конфликт версий!';
+      dom.btnCloudSync.classList.add('cloud-warn');
+    } else if (state.cloud.status === 'error') {
+      dom.cloudBtnLabel.textContent = 'Ошибка облака';
+      dom.btnCloudSync.classList.add('cloud-warn');
+    } else if (state.cloud.status === 'synced') {
+      dom.cloudBtnLabel.textContent = `Облако ✓ (v${state.cloud.lastRev})`;
+      dom.btnCloudSync.classList.add('cloud-ok');
+    } else {
+      dom.cloudBtnLabel.textContent = 'Облако (подкл.)';
+    }
+  }
+
+  function getLocalDailyBackups() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(BACKUPS_KEY) || '[]');
+      return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveDailyLocalBackup(forceToday = false) {
+    if (!state.project) return false;
+    const today = new Date().toISOString().slice(0, 10);
+    const list = getLocalDailyBackups();
+    const existsToday = list.some((b) => b.date === today);
+    if (existsToday && !forceToday) return false;
+
+    const entry = {
+      date: today,
+      createdAt: new Date().toISOString(),
+      project: serializeProject(state.project, false)
+    };
+    const filtered = list.filter((b) => b.date !== today);
+    filtered.unshift(entry);
+    while (filtered.length > 14) filtered.pop();
+
+    try {
+      localStorage.setItem(BACKUPS_KEY, JSON.stringify(filtered));
+      return true;
+    } catch (_) {
+      // Fallback: strip inline data URLs in backup if localStorage quota is tight
+      entry.project = serializeProject(state.project, true);
+      try {
+        localStorage.setItem(BACKUPS_KEY, JSON.stringify(filtered.slice(0, 7)));
+        return true;
+      } catch (__) {
+        return false;
+      }
+    }
+  }
+
+  function buildGasUrl(params = {}) {
+    const url = new URL(state.cloud.webAppUrl);
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+    }
+    if (state.cloud.secret) url.searchParams.set('secret', state.cloud.secret);
+    return url.toString();
+  }
+
+  async function cloudPullProject(silent = false) {
+    if (!state.cloud.webAppUrl) return false;
+    const resp = await fetch(buildGasUrl({ action: 'get' }), { cache: 'no-store' });
+    const data = await resp.json();
+    if (!data.ok) throw new Error(data.error || 'Ошибка чтения из таблицы');
+    if (data.exists && data.project) {
+      state.project = normalizeProject(data.project);
+      if (!state.project.walls.some((w) => w.id === state.activeTab)) {
+        state.activeTab = state.project.walls[0]?.id || 'overview';
+      }
+      state.selection = null;
+      state.cloud.lastRev = Number(data.rev) || 1;
+      state.cloud.status = 'synced';
+      state.cloud.conflictInfo = null;
+      saveCloudConfig();
+      pushHistory();
+      saveToLocalStorage(`Google Таблица (v${state.cloud.lastRev}${data.editor ? `, ${data.editor}` : ''})`);
+      renderAll();
+      updateCloudBadge();
+      if (!silent) toast(`Загружено из Google Таблицы (v${state.cloud.lastRev})`, 'success');
+      return true;
+    }
+    state.cloud.lastRev = 0;
+    state.cloud.status = 'synced';
+    updateCloudBadge();
+    return false;
+  }
+
+  let cloudPushTimer = null;
+  function scheduleCloudPush() {
+    if (!state.cloud.webAppUrl || !state.cloud.autoSync) return;
+    clearTimeout(cloudPushTimer);
+    cloudPushTimer = setTimeout(() => {
+      cloudPushTimer = null;
+      cloudPushProject(false, true).catch(() => {});
+    }, 1800);
+  }
+
+  async function cloudPushProject(force = false, silent = false) {
+    if (!state.cloud.webAppUrl) return null;
+    state.cloud.status = 'saving';
+    updateCloudBadge();
+    try {
+      const resp = await fetch(state.cloud.webAppUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'save',
+          baseRev: state.cloud.lastRev,
+          force,
+          editor: state.cloud.editor || 'Без имени',
+          secret: state.cloud.secret || '',
+          project: serializeProject(state.project, false)
+        })
+      });
+      const data = await resp.json();
+      if (data.conflict) {
+        state.cloud.status = 'conflict';
+        state.cloud.conflictInfo = data;
+        updateCloudBadge();
+        toast(`Конфликт: в Google Таблице уже есть правка от «${data.editor || 'друга'}» (v${data.rev}). Откройте «Облако»!`, 'warn');
+        return data;
+      }
+      if (!data.ok) throw new Error(data.error || 'Ошибка сохранения');
+      state.cloud.lastRev = Number(data.rev) || (state.cloud.lastRev + 1);
+      state.cloud.status = 'synced';
+      state.cloud.conflictInfo = null;
+      saveCloudConfig();
+      state.syncSource = `Google Таблица (v${state.cloud.lastRev})`;
+      updateSyncBadge();
+      updateCloudBadge();
+      if (!silent) toast(`Сохранено в Google Таблицу (v${state.cloud.lastRev})`, 'success');
+      return data;
+    } catch (err) {
+      state.cloud.status = 'error';
+      updateCloudBadge();
+      if (!silent) toast(`Ошибка облака: ${err.message}`, 'error');
+      throw err;
+    }
+  }
+
+  function startCloudPolling() {
+    setInterval(async () => {
+      if (!state.cloud.webAppUrl || !state.cloud.autoSync) return;
+      if (state.interaction || state.pendingPlacement || cloudPushTimer) return;
+      if (state.cloud.status === 'saving' || state.cloud.status === 'conflict') return;
+      try {
+        const resp = await fetch(buildGasUrl({ action: 'meta' }), { cache: 'no-store' });
+        const meta = await resp.json();
+        if (meta.ok && meta.exists && Number(meta.rev) > state.cloud.lastRev) {
+          await cloudPullProject(true);
+          toast(`Обновлено от «${meta.editor || 'напарника'}» (v${meta.rev})`, 'info');
+        }
+      } catch (_) {}
+    }, 12000);
   }
 
   function toBase64Url(bytes) {
@@ -466,6 +691,8 @@
   }
 
   async function initProjectData() {
+    loadCloudConfig();
+
     // 1. Check URL #state=
     if (window.location.hash && window.location.hash.startsWith('#state=')) {
       try {
@@ -484,7 +711,21 @@
       }
     }
 
-    // 2. Check localStorage
+    // 2. Try Google Sheets Cloud if configured
+    if (state.cloud.webAppUrl) {
+      try {
+        const pulled = await cloudPullProject(true);
+        if (pulled) {
+          saveDailyLocalBackup(false);
+          return;
+        }
+      } catch (_) {
+        state.cloud.status = 'error';
+        updateCloudBadge();
+      }
+    }
+
+    // 3. Check localStorage
     const cached = localStorage.getItem(STORAGE_KEY);
     if (cached) {
       try {
@@ -493,20 +734,30 @@
         state.syncSource = 'Из localStorage';
         pushHistory();
         updateSyncBadge();
+        saveDailyLocalBackup(false);
         return;
       } catch (_) {
         localStorage.removeItem(STORAGE_KEY);
       }
     }
 
-    // 3. Fetch ./data/project.json
+    // 4. Fetch ./data/project.json
     try {
       const repoJson = await fetchRepoProject();
+      if (repoJson?.sync?.webAppUrl && !state.cloud.webAppUrl) {
+        state.cloud.webAppUrl = String(repoJson.sync.webAppUrl).trim();
+        saveCloudConfig();
+        try {
+          const pulled = await cloudPullProject(true);
+          if (pulled) return;
+        } catch (_) {}
+      }
       state.project = normalizeProject(repoJson);
       state.activeTab = state.project.walls[0]?.id || 'overview';
       state.syncSource = 'Из репозитория (./data/project.json)';
       pushHistory();
       updateSyncBadge();
+      saveDailyLocalBackup(false);
     } catch (err) {
       state.project = normalizeProject(DEFAULT_PROJECT);
       state.activeTab = state.project.walls[0]?.id || 'overview';
@@ -784,6 +1035,15 @@
     const r = 42 * scaleFactor;
     const dash = isExisting ? '8 5' : null;
     const sw = (isExisting ? 2.2 : 3) * scaleFactor;
+
+    // Expanded invisible touch/mouse hit target for easy selection on tablets/phones
+    if (interactive) {
+      g.appendChild(svgEl('circle', {
+        cx, cy, r: r * 2.2,
+        fill: 'transparent',
+        'pointer-events': 'all'
+      }));
+    }
 
     // White/Wall halo behind symbol for readability over design images
     g.appendChild(svgEl('circle', {
@@ -1226,6 +1486,51 @@
         }
       }
     }
+
+    // 10. Touch / Aiming Crosshair Preview (before pointerup placement)
+    if (state.pendingPlacement) {
+      const tw = state.pendingPlacement.targetWc;
+      const sx = tw.x;
+      const sy = H - tw.y;
+      const crossR = Math.max(70, state.viewBox.w * 0.03);
+      dom.layerOverlay.appendChild(svgEl('line', {
+        x1: sx - crossR, y1: sy, x2: sx + crossR, y2: sy,
+        stroke: 'var(--accent)', 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke', 'pointer-events': 'none'
+      }));
+      dom.layerOverlay.appendChild(svgEl('line', {
+        x1: sx, y1: sy - crossR, x2: sx, y2: sy + crossR,
+        stroke: 'var(--accent)', 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke', 'pointer-events': 'none'
+      }));
+      dom.layerOverlay.appendChild(svgEl('circle', {
+        cx: sx, cy: sy, r: Math.max(36, state.viewBox.w * 0.014),
+        fill: 'rgba(59, 130, 246, 0.16)', stroke: 'var(--accent)',
+        'stroke-width': 2, 'vector-effect': 'non-scaling-stroke', 'pointer-events': 'none'
+      }));
+      const lbl = `${Math.round(tw.x)}, ${Math.round(tw.y)} мм`;
+      dom.layerOverlay.appendChild(svgEl('rect', {
+        x: sx - 110, y: sy - 95, width: 220, height: 38, rx: 6,
+        fill: 'var(--dim-halo)', stroke: 'var(--accent)', 'stroke-width': 1.2,
+        'vector-effect': 'non-scaling-stroke', 'pointer-events': 'none'
+      }));
+      dom.layerOverlay.appendChild(svgEl('text', {
+        x: sx, y: sy - 76, fill: 'var(--accent)',
+        'font-size': 26, 'font-family': 'var(--font-mono)', 'font-weight': 700,
+        'text-anchor': 'middle', 'dominant-baseline': 'central', 'pointer-events': 'none'
+      }, lbl));
+    }
+
+    // Update floating route touch HUD
+    if (dom.routeTouchHud) {
+      const showRouteHud = state.activeTool === 'route' && state.routeDraft && state.routeDraft.points.length >= 1;
+      dom.routeTouchHud.classList.toggle('hidden', !showRouteHud);
+      if (showRouteHud) {
+        const previewPts = state.routeDraft.cursor
+          ? [...state.routeDraft.points, state.routeDraft.cursor]
+          : state.routeDraft.points;
+        const lenMm = computeRouteLengthMm({ points: previewPts });
+        dom.routeTouchInfo.textContent = `Штроба: ${formatMeters(lenMm)} (${state.routeDraft.points.length} т.)`;
+      }
+    }
   }
 
   /* ========================================================================
@@ -1346,12 +1651,20 @@
       }
     }
 
+    const pluralPosts = (n) => {
+      const m10 = n % 10;
+      const m100 = n % 100;
+      if (m10 === 1 && m100 !== 11) return `${n} пост`;
+      if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} поста`;
+      return `${n} постов`;
+    };
+
     let rowsHtml = '';
     for (const [k, meta] of Object.entries(POINT_TYPES)) {
       const c = typeCounts[k];
       rowsHtml += `<tr>
         <td>${escapeHtml(meta.label)}</td>
-        <td class="input-mono">${c.planned}${k === 'socket' && c.posts ? ` (${c.posts} постов)` : ''}</td>
+        <td class="input-mono">${c.planned}${k === 'socket' && c.posts ? ` (${pluralPosts(c.posts)})` : ''}</td>
         <td class="input-mono">${c.existing}</td>
       </tr>`;
     }
@@ -1999,9 +2312,11 @@
       const pType = tool.slice(6);
       const label = POINT_TYPES[pType]?.label || 'Точка';
       const st = state.newPointStatus === 'existing' ? 'Существующая (До)' : 'Новая (После)';
-      dom.hudToolHint.textContent = `Добавление «${label}» [${st}] — кликните по стене (шаг 10 мм, Shift: 1 мм)`;
+      dom.hudToolHint.textContent = `Добавление «${label}» [${st}] — тап или зажмите и наведите прицел`;
+      dom.btnPlaceCenter.classList.remove('hidden');
     } else {
       dom.hudToolHint.textContent = hints[tool] || '';
+      dom.btnPlaceCenter.classList.add('hidden');
     }
 
     updateCanvasCursor();
@@ -2096,18 +2411,44 @@
 
     const activeTouches = new Map();
     let pinchLastDist = null;
+    let pinchLastMid = null;
+
+    const placePointAt = (wall, type, x, y) => {
+      const pt = {
+        id: uid('pt'),
+        type,
+        status: state.newPointStatus,
+        x: clamp(x, -200, wall.width + 200),
+        y: clamp(y, -100, wall.height + 300),
+        posts: 1,
+        variant: type === 'switch' ? SWITCH_VARIANTS[0] : type === 'tv_ac' ? TVAC_VARIANTS[0] : '',
+        group: '',
+        note: ''
+      };
+      wall.electricalPoints.push(pt);
+      wall.layers[pt.status === 'existing' ? 'pointsExisting' : 'pointsPlanned'].visible = true;
+      state.selection = { kind: 'point', id: pt.id };
+      commitChange();
+      renderAll();
+    };
 
     dom.cadSvg.addEventListener('pointerdown', (e) => {
       const wall = getActiveWall();
       if (!wall) return;
-      dom.cadSvg.focus();
+      if (e.pointerType !== 'touch') {
+        dom.cadSvg.focus();
+      }
 
       if (e.pointerType === 'touch') {
         activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        if (activeTouches.size === 2) {
+        if (activeTouches.size >= 2) {
+          // Cancel any single-finger placement or drag immediately when 2nd finger lands
+          state.pendingPlacement = null;
           const pts = [...activeTouches.values()];
           pinchLastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          pinchLastMid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
           state.interaction = { mode: 'pinch' };
+          renderActiveCanvas();
           return;
         }
       }
@@ -2127,58 +2468,39 @@
         return;
       }
 
-      if (e.button !== 0) return;
+      if (e.button !== 0 && e.pointerType !== 'touch') return;
 
       const world = clientToWorld(e.clientX, e.clientY);
       const wc = svgToWallCoords(world.svgX, world.svgY, wall);
-      const sx = snapVal(wc.x, e.shiftKey);
-      const sy = snapVal(wc.y, e.shiftKey);
+      const free = e.shiftKey || state.fineSnap;
+      const sx = snapVal(wc.x, free);
+      const sy = snapVal(wc.y, free);
 
-      // Tool: Add Electrical Point
-      if (state.activeTool.startsWith('point-')) {
-        const type = state.activeTool.slice(6);
-        const pt = {
-          id: uid('pt'),
-          type,
-          status: state.newPointStatus,
-          x: clamp(sx, -200, wall.width + 200),
-          y: clamp(sy, -100, wall.height + 300),
-          posts: 1,
-          variant: type === 'switch' ? SWITCH_VARIANTS[0] : type === 'tv_ac' ? TVAC_VARIANTS[0] : '',
-          group: '',
-          note: ''
-        };
-        wall.electricalPoints.push(pt);
-        wall.layers[pt.status === 'existing' ? 'pointsExisting' : 'pointsPlanned'].visible = true;
-        state.selection = { kind: 'point', id: pt.id };
-        commitChange();
-        renderAll();
-        return;
-      }
-
-      // Tool: Route (Orthogonal polyline)
-      if (state.activeTool === 'route') {
-        const snapped = snapToNearestPointOrGrid(wc.x, wc.y, wall, e.shiftKey);
-        if (!state.routeDraft) {
-          state.routeDraft = { points: [snapped], cursor: snapped };
-        } else {
-          const prev = state.routeDraft.points[state.routeDraft.points.length - 1];
-          const nextPt = constrainOrthogonal(prev, snapped);
-          if (nextPt.x !== prev.x || nextPt.y !== prev.y) {
-            state.routeDraft.points.push(nextPt);
-          }
+      // Tools that place on pointerup (prevents accidental drops on 2-finger pinch & enables touch aiming)
+      if (
+        state.activeTool.startsWith('point-') ||
+        state.activeTool === 'route' ||
+        state.activeTool === 'furniture' ||
+        state.activeTool === 'opening'
+      ) {
+        try { dom.cadSvg.setPointerCapture(e.pointerId); } catch (_) {}
+        let targetWc = { x: sx, y: sy };
+        if (state.activeTool === 'route') {
+          const snapped = snapToNearestPointOrGrid(wc.x, wc.y, wall, free);
+          targetWc = state.routeDraft
+            ? constrainOrthogonal(state.routeDraft.points[state.routeDraft.points.length - 1], snapped)
+            : snapped;
         }
+        state.pendingPlacement = {
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+          tool: state.activeTool,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          targetWc,
+          dragged: false
+        };
         renderActiveCanvas();
-        return;
-      }
-
-      // Tool: Furniture / Opening quick modal or drop
-      if (state.activeTool === 'furniture') {
-        openFurnitureModal(sx, sy);
-        return;
-      }
-      if (state.activeTool === 'opening') {
-        openOpeningModal(sx, sy);
         return;
       }
 
@@ -2266,17 +2588,56 @@
 
       if (e.pointerType === 'touch' && activeTouches.has(e.pointerId)) {
         activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        if (activeTouches.size === 2 && state.interaction?.mode === 'pinch') {
+        if (activeTouches.size >= 2 && state.interaction?.mode === 'pinch') {
           const pts = [...activeTouches.values()];
           const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+
+          // Two-finger pan by midpoint movement
+          if (pinchLastMid) {
+            const rect = dom.cadSvg.getBoundingClientRect();
+            const scale = Math.min(rect.width / state.viewBox.w, rect.height / state.viewBox.h);
+            state.viewBox.x -= (mid.x - pinchLastMid.x) / scale;
+            state.viewBox.y -= (mid.y - pinchLastMid.y) / scale;
+            applyViewBox();
+          }
+          // Two-finger pinch zoom around midpoint
           if (pinchLastDist > 0 && dist > 0) {
-            const cx = (pts[0].x + pts[1].x) / 2;
-            const cy = (pts[0].y + pts[1].y) / 2;
-            zoomAt(pinchLastDist / dist, cx, cy);
+            zoomAt(pinchLastDist / dist, mid.x, mid.y);
           }
           pinchLastDist = dist;
+          pinchLastMid = mid;
           return;
         }
+      }
+
+      const free = e.shiftKey || state.fineSnap;
+
+      // Update live aiming crosshair if user is placing via tap/drag
+      if (state.pendingPlacement && state.pendingPlacement.pointerId === e.pointerId) {
+        const moveDist = Math.hypot(
+          e.clientX - state.pendingPlacement.startClientX,
+          e.clientY - state.pendingPlacement.startClientY
+        );
+        if (moveDist >= 10) state.pendingPlacement.dragged = true;
+        // On touch drag, aim 48px above finger so finger never hides the target
+        const aimY = (e.pointerType === 'touch' && state.pendingPlacement.dragged)
+          ? e.clientY - 48
+          : e.clientY;
+        const aimWorld = clientToWorld(e.clientX, aimY);
+        const aimWc = svgToWallCoords(aimWorld.svgX, aimWorld.svgY, wall);
+        let targetWc = { x: snapVal(aimWc.x, free), y: snapVal(aimWc.y, free) };
+        if (state.pendingPlacement.tool === 'route') {
+          const snapped = snapToNearestPointOrGrid(aimWc.x, aimWc.y, wall, free);
+          targetWc = state.routeDraft
+            ? constrainOrthogonal(state.routeDraft.points[state.routeDraft.points.length - 1], snapped)
+            : snapped;
+          if (state.routeDraft) state.routeDraft.cursor = targetWc;
+        }
+        state.pendingPlacement.targetWc = targetWc;
+        dom.hudCoords.textContent = `X: ${Math.round(targetWc.x)} мм | Y (пол): ${Math.round(targetWc.y)} мм`;
+        renderActiveCanvas();
+        return;
       }
 
       const world = clientToWorld(e.clientX, e.clientY);
@@ -2286,7 +2647,7 @@
 
       if (state.activeTool === 'route' && state.routeDraft) {
         const prev = state.routeDraft.points[state.routeDraft.points.length - 1];
-        const snapped = snapToNearestPointOrGrid(wc.x, wc.y, wall, e.shiftKey);
+        const snapped = snapToNearestPointOrGrid(wc.x, wc.y, wall, free);
         state.routeDraft.cursor = constrainOrthogonal(prev, snapped);
         renderActiveCanvas();
       }
@@ -2308,7 +2669,6 @@
         const dx = wc.x - state.interaction.startWc.x;
         const dy = wc.y - state.interaction.startWc.y;
         const { kind, id } = state.interaction;
-        const free = e.shiftKey;
 
         let item = null;
         if (kind === 'point') item = wall.electricalPoints.find((p) => p.id === id);
@@ -2334,7 +2694,6 @@
         const item = list.find((it) => it.id === id);
         if (!item) return;
 
-        const free = e.shiftKey;
         let nx = orig.x;
         let ny = orig.y;
         let nw = orig.width;
@@ -2365,7 +2724,47 @@
 
     const endPointer = (e) => {
       activeTouches.delete(e.pointerId);
-      if (activeTouches.size < 2) pinchLastDist = null;
+      if (activeTouches.size < 2) {
+        pinchLastDist = null;
+        pinchLastMid = null;
+      }
+
+      if (state.pendingPlacement && state.pendingPlacement.pointerId === e.pointerId) {
+        const pending = state.pendingPlacement;
+        state.pendingPlacement = null;
+        const wall = getActiveWall();
+        if (e.type === 'pointerup' && wall && activeTouches.size === 0) {
+          const { x, y } = pending.targetWc;
+          if (pending.tool.startsWith('point-')) {
+            placePointAt(wall, pending.tool.slice(6), x, y);
+            return;
+          }
+          if (pending.tool === 'route') {
+            if (!state.routeDraft) {
+              state.routeDraft = { points: [{ x, y }], cursor: { x, y } };
+            } else {
+              const prev = state.routeDraft.points[state.routeDraft.points.length - 1];
+              if (x !== prev.x || y !== prev.y) {
+                state.routeDraft.points.push({ x, y });
+              }
+            }
+            renderActiveCanvas();
+            return;
+          }
+          if (pending.tool === 'furniture') {
+            openFurnitureModal(x, y);
+            renderActiveCanvas();
+            return;
+          }
+          if (pending.tool === 'opening') {
+            openOpeningModal(x, y);
+            renderActiveCanvas();
+            return;
+          }
+        }
+        renderActiveCanvas();
+      }
+
       if (!state.interaction) return;
       if (state.interaction.moved) {
         commitChange();
@@ -2377,6 +2776,15 @@
 
     dom.cadSvg.addEventListener('pointerup', endPointer);
     dom.cadSvg.addEventListener('pointercancel', endPointer);
+
+    // Quick place in center of visible wall for tiny screens
+    dom.btnPlaceCenter.addEventListener('click', () => {
+      const wall = getActiveWall();
+      if (!wall || !state.activeTool.startsWith('point-')) return;
+      const cx = snapVal(state.viewBox.x + state.viewBox.w / 2, state.fineSnap);
+      const cy = snapVal(wall.height - (state.viewBox.y + state.viewBox.h / 2), state.fineSnap);
+      placePointAt(wall, state.activeTool.slice(6), cx, cy);
+    });
   }
 
   /* ========================================================================
@@ -2391,7 +2799,198 @@
 
   function closeModal() {
     dom.modalBackdrop.classList.add('hidden');
+    dom.modalBody.closest('.modal-card')?.classList.remove('modal-card-wide');
     dom.modalBody.innerHTML = '';
+  }
+
+  function openCloudSyncModal() {
+    const localBackups = getLocalDailyBackups();
+    const conflictHtml = state.cloud.conflictInfo
+      ? `<div class="tips-box" style="border-color:#f59e0b;color:#f59e0b;">
+           <b>Обнаружен конфликт версий!</b> В таблице уже есть версия <b>v${state.cloud.conflictInfo.rev}</b> от «${escapeHtml(state.cloud.conflictInfo.editor || 'друга')}».
+           <div style="display:flex;gap:6px;margin-top:6px;">
+             <button type="button" id="mc-pull-conflict" class="btn btn-xs btn-primary">Загрузить из таблицы</button>
+             <button type="button" id="mc-force-push" class="btn btn-xs btn-danger">Перезаписать своими</button>
+           </div>
+         </div>`
+      : '';
+
+    const localBackupsHtml = localBackups.length
+      ? localBackups.map((b, idx) => `
+          <div class="backup-item">
+            <span><b>${escapeHtml(b.date)}</b> (${new Date(b.createdAt).toLocaleTimeString('ru-RU')})</span>
+            <button type="button" class="btn btn-xs" data-restore-local="${idx}">Восстановить</button>
+          </div>
+        `).join('')
+      : '<div class="panel-hint">Локальных снимков пока нет.</div>';
+
+    openModal('Облачная синхронизация (Google Таблица) и Бэкапы', `
+      ${conflictHtml}
+      <div class="field">
+        <label>URL веб-приложения Google Apps Script (Web App)</label>
+        <input id="mc-url" type="url" class="input input-mono" placeholder="https://script.google.com/macros/s/.../exec" value="${escapeHtml(state.cloud.webAppUrl)}">
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <label>Ваше имя (кто редактирует)</label>
+          <input id="mc-editor" type="text" class="input" placeholder="Я / Друг" value="${escapeHtml(state.cloud.editor)}">
+        </div>
+        <div class="field">
+          <label>Секретный ключ (если задан)</label>
+          <input id="mc-secret" type="password" class="input" placeholder="Необязательно" value="${escapeHtml(state.cloud.secret)}">
+        </div>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;">
+        <input id="mc-autosync" type="checkbox" ${state.cloud.autoSync ? 'checked' : ''}>
+        <span>Автосинхронизация (сохранять изменения и проверять правки друга каждые 12 сек)</span>
+      </label>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        <button id="mc-save-cfg" type="button" class="btn btn-sm btn-primary">Подключить</button>
+        <button id="mc-push" type="button" class="btn btn-sm" ${!state.cloud.webAppUrl ? 'disabled' : ''}>Отправить в таблицу</button>
+        <button id="mc-pull" type="button" class="btn btn-sm" ${!state.cloud.webAppUrl ? 'disabled' : ''}>Загрузить из таблицы</button>
+        <button id="mc-cloud-backup" type="button" class="btn btn-sm" ${!state.cloud.webAppUrl ? 'disabled' : ''}>Бэкап в таблицу сейчас</button>
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <b style="font-size:12px;">Облачные бэкапы (лист «Бэкапы» в Google Таблице)</b>
+          <button id="mc-load-cloud-backups" type="button" class="btn btn-xs" ${!state.cloud.webAppUrl ? 'disabled' : ''}>Обновить список</button>
+        </div>
+        <div id="mc-cloud-backups-list" class="backup-list">
+          <div class="panel-hint">${state.cloud.webAppUrl ? 'Нажмите «Обновить список», чтобы увидеть бэкапы из таблицы.' : 'Сначала подключите URL Apps Script.'}</div>
+        </div>
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <b style="font-size:12px;">Локальные суточные снимки (в браузере)</b>
+          <button id="mc-local-backup-now" type="button" class="btn btn-xs">+ Снимок сейчас</button>
+        </div>
+        <div class="backup-list">${localBackupsHtml}</div>
+      </div>
+    `, (body) => {
+      const modalCard = body.closest('.modal-card');
+      modalCard?.classList.add('modal-card-wide');
+
+      const readFields = () => {
+        state.cloud.webAppUrl = body.querySelector('#mc-url').value.trim();
+        state.cloud.editor = body.querySelector('#mc-editor').value.trim() || 'Я';
+        state.cloud.secret = body.querySelector('#mc-secret').value.trim();
+        state.cloud.autoSync = body.querySelector('#mc-autosync').checked;
+        saveCloudConfig();
+        updateCloudBadge();
+      };
+
+      body.querySelector('#mc-save-cfg').addEventListener('click', async () => {
+        readFields();
+        if (!state.cloud.webAppUrl) {
+          state.cloud.status = 'disconnected';
+          updateCloudBadge();
+          toast('Облако отключено', 'info');
+          closeModal();
+          return;
+        }
+        try {
+          const pulled = await cloudPullProject(false);
+          if (!pulled) {
+            await cloudPushProject(true, false);
+          }
+          closeModal();
+        } catch (err) {
+          toast(`Не удалось подключиться: ${err.message}`, 'error');
+        }
+      });
+
+      body.querySelector('#mc-push').addEventListener('click', async () => {
+        readFields();
+        await cloudPushProject(false, false);
+      });
+      body.querySelector('#mc-pull').addEventListener('click', async () => {
+        readFields();
+        await cloudPullProject(false);
+        closeModal();
+      });
+      body.querySelector('#mc-pull-conflict')?.addEventListener('click', async () => {
+        await cloudPullProject(false);
+        closeModal();
+      });
+      body.querySelector('#mc-force-push')?.addEventListener('click', async () => {
+        await cloudPushProject(true, false);
+        closeModal();
+      });
+
+      body.querySelector('#mc-cloud-backup').addEventListener('click', async () => {
+        readFields();
+        try {
+          const resp = await fetch(state.cloud.webAppUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'backup', secret: state.cloud.secret || '' })
+          });
+          const data = await resp.json();
+          if (!data.ok) throw new Error(data.error || 'Ошибка');
+          toast(data.created ? `Бэкап за ${data.date} сохранён в лист «Бэкапы»!` : (data.reason || 'Готово'), 'success');
+        } catch (err) {
+          toast(`Ошибка бэкапа: ${err.message}`, 'error');
+        }
+      });
+
+      body.querySelector('#mc-load-cloud-backups').addEventListener('click', async () => {
+        readFields();
+        const box = body.querySelector('#mc-cloud-backups-list');
+        box.innerHTML = '<div class="panel-hint">Загрузка...</div>';
+        try {
+          const resp = await fetch(buildGasUrl({ action: 'backups' }), { cache: 'no-store' });
+          const data = await resp.json();
+          if (!data.ok) throw new Error(data.error || 'Ошибка');
+          if (!data.backups.length) {
+            box.innerHTML = '<div class="panel-hint">В листе «Бэкапы» пока нет записей.</div>';
+            return;
+          }
+          box.innerHTML = data.backups.map((b) => `
+            <div class="backup-item">
+              <span><b>${escapeHtml(b.date)}</b> · v${b.rev} (${escapeHtml(b.editor || '—')})</span>
+              <button type="button" class="btn btn-xs" data-restore-cloud="${b.rowIndex}">Восстановить</button>
+            </div>
+          `).join('');
+          box.querySelectorAll('[data-restore-cloud]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              if (!confirm('Восстановить проект из этой резервной копии?')) return;
+              const rResp = await fetch(buildGasUrl({ action: 'getBackup', row: btn.dataset.restoreCloud }), { cache: 'no-store' });
+              const rData = await rResp.json();
+              if (!rData.ok || !rData.backup?.project) return toast('Не удалось прочитать бэкап', 'error');
+              state.project = normalizeProject(rData.backup.project);
+              state.activeTab = state.project.walls[0]?.id || 'overview';
+              state.selection = null;
+              commitChange();
+              renderAll();
+              closeModal();
+              toast(`Восстановлена копия от ${rData.backup.date}`, 'success');
+            });
+          });
+        } catch (err) {
+          box.innerHTML = `<div class="panel-hint">Ошибка: ${escapeHtml(err.message)}</div>`;
+        }
+      });
+
+      body.querySelector('#mc-local-backup-now').addEventListener('click', () => {
+        saveDailyLocalBackup(true);
+        toast('Локальный снимок сохранён', 'success');
+        openCloudSyncModal();
+      });
+
+      body.querySelectorAll('[data-restore-local]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const b = localBackups[Number(btn.dataset.restoreLocal)];
+          if (!b || !confirm(`Восстановить локальный снимок от ${b.date}?`)) return;
+          state.project = normalizeProject(b.project);
+          state.activeTab = state.project.walls[0]?.id || 'overview';
+          state.selection = null;
+          commitChange();
+          renderAll();
+          closeModal();
+          toast(`Восстановлен локальный снимок от ${b.date}`, 'success');
+        });
+      });
+    });
   }
 
   function openWallModal(existingWall = null) {
@@ -2853,6 +3452,9 @@
       }
     });
 
+    // Cloud sync & backups
+    dom.btnCloudSync.addEventListener('click', openCloudSyncModal);
+
     // Print A4
     dom.btnPrint.addEventListener('click', () => {
       buildPrintSheet();
@@ -2877,6 +3479,26 @@
     dom.btnUndo.addEventListener('click', undo);
     dom.btnRedo.addEventListener('click', redo);
     dom.btnFitView.addEventListener('click', () => fitWallToView(getActiveWall()));
+
+    // Touch-friendly HUD controls (Snap 10mm/1mm, Sidebar toggle, Route Finish/Cancel)
+    dom.btnSnapToggle.addEventListener('click', () => {
+      state.fineSnap = !state.fineSnap;
+      dom.btnSnapToggle.textContent = state.fineSnap ? 'Шаг: 1 мм' : 'Шаг: 10 мм';
+      dom.btnSnapToggle.classList.toggle('btn-snap-fine', state.fineSnap);
+    });
+    dom.btnToggleSidebar.addEventListener('click', () => {
+      const collapsed = dom.rightSidebar.classList.toggle('collapsed');
+      dom.btnToggleSidebar.textContent = collapsed ? 'Панель +' : 'Панель';
+      requestAnimationFrame(() => {
+        renderRulers();
+        updateZoomLabel();
+      });
+    });
+    dom.btnRouteFinish.addEventListener('click', finishRouteDraft);
+    dom.btnRouteCancel.addEventListener('click', () => {
+      state.routeDraft = null;
+      renderActiveCanvas();
+    });
 
     // Zoom pill
     dom.btnZoomIn.addEventListener('click', () => zoomAt(1 / 1.25));
@@ -2992,6 +3614,12 @@
     bindGlobalEvents();
     bindCanvasEvents();
     await initProjectData();
+    startCloudPolling();
+    // Auto-collapse schedule drawer on touch / narrow screens so canvas stays spacious
+    if (window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 1024) {
+      dom.scheduleDrawer.classList.add('collapsed');
+      dom.btnToggleSchedule.setAttribute('aria-expanded', 'false');
+    }
     renderAll();
     setActiveTool('select');
     if (state.activeTab !== 'overview') {

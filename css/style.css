@@ -708,8 +708,77 @@ html, body {
   width: 100%;
   height: 100%;
   display: block;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
   user-select: none;
   outline: none;
+}
+
+.btn, .tool-btn, .wall-tab, .status-pill, .icon-toggle, .btn-zoom, .btn-zoom-val {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.route-touch-hud {
+  position: absolute;
+  bottom: 12px;
+  left: 38px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  z-index: 9;
+}
+
+.right-sidebar.collapsed {
+  display: none !important;
+}
+
+.btn-snap-fine {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cloud-ok {
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #22c55e;
+}
+
+.cloud-warn {
+  border-color: rgba(245, 158, 11, 0.65);
+  color: #f59e0b;
+}
+
+.modal-card-wide {
+  max-width: 560px;
+}
+
+.backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.backup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
 }
 
 #cad-svg.cursor-pan { cursor: grab; }
@@ -1403,6 +1472,24 @@ html, body {
     max-height: 36vh;
     border-left: none;
     border-top: 1px solid var(--border);
+  }
+}
+
+@media (pointer: coarse) {
+  .btn-xs {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+  .tool-btn {
+    padding: 8px 3px;
+  }
+  .icon-toggle {
+    width: 30px;
+    height: 30px;
+  }
+  .btn-zoom, .btn-zoom-val {
+    padding: 8px 12px;
+    font-size: 13px;
   }
 }
 

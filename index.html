@@ -65,6 +65,11 @@
           <span>Копировать ссылку</span>
         </button>
 
+        <button id="btn-cloud-sync" class="btn btn-sm" type="button" title="Онлайн-синхронизация через Google Таблицу и ежедневные резервные копии">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+          <span id="cloud-btn-label">Облако / Бэкапы</span>
+        </button>
+
         <button id="btn-print" class="btn btn-sm btn-primary" type="button" title="Печать чертежа выбранной стены и экспликации на лист А4 (альбомная)">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
           <span>Печать А4</span>
@@ -189,7 +194,10 @@
             </div>
             <div class="hud-right">
               <span id="hud-coords" class="hud-coords">X: — мм | Y (пол): — мм</span>
+              <button id="btn-snap-toggle" class="btn btn-xs" type="button" title="Переключить шаг сетки (10 мм / 1 мм без Shift)">Шаг: 10 мм</button>
+              <button id="btn-place-center" class="btn btn-xs btn-accent-outline hidden" type="button" title="Поставить точку в центр видимой области">+ В центр</button>
               <button id="btn-wall-settings" class="btn btn-xs" type="button" title="Параметры активной стены">⚙ Стена</button>
+              <button id="btn-toggle-sidebar" class="btn btn-xs" type="button" title="Показать/скрыть панель слоёв и свойств">Панель</button>
             </div>
           </div>
 
@@ -231,6 +239,13 @@
                   <g id="layer-overlay"></g>
                 </g>
               </svg>
+            </div>
+
+            <!-- Floating Route Finish Bar (touch-friendly) -->
+            <div id="route-touch-hud" class="route-touch-hud hidden">
+              <span id="route-touch-info">Штроба: 0.00 м</span>
+              <button id="btn-route-finish" class="btn btn-xs btn-primary" type="button">✓ Завершить</button>
+              <button id="btn-route-cancel" class="btn btn-xs" type="button">✕ Отмена</button>
             </div>
 
             <!-- Floating Bottom Zoom Controls -->
