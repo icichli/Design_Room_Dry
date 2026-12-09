@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "projectName": "Планировка электрики и дизайна",
+  "updatedAt": "2026-12-09T10:30:00.000Z",
+  "walls": [
+    {
+      "id": "wall-1",
+      "name": "Стена 1 (3500×2650)",
+      "width": 3500,
+      "height": 2650,
+      "openings": [],
+      "furniture": [],
+      "electricalPoints": [],
+      "cableRoutes": [],
+      "designLayers": [],
+      "layerSettings": {
+        "design": {
+          "visible": true,
+          "locked": false
+        },
+        "openings": {
+          "visible": true,
+          "locked": false
+        },
+        "furniture": {
+          "visible": true,
+          "locked": false
+        },
+        "cables": {
+          "visible": true,
+          "locked": false
+        },
+        "electricalExisting": {
+          "visible": true,
+          "locked": false
+        },
+        "electricalPlanned": {
+          "visible": true,
+          "locked": false
+        },
+        "dimensions": {
+          "visible": true,
+          "locked": true
+        }
+      }
+    }
+  ]
+}
