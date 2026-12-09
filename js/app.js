@@ -690,6 +690,30 @@
     return await resp.json();
   }
 
+  async function resetFromRepo() {
+    if (localStorage.getItem(STORAGE_KEY) && !confirm('Сбросить локальные изменения и загрузить свежий ./data/project.json с сервера?')) {
+      return;
+    }
+    localStorage.removeItem(STORAGE_KEY);
+    if (window.location.hash.startsWith('#state=')) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    try {
+      const repoJson = await fetchRepoProject();
+      state.project = normalizeProject(repoJson);
+      state.activeTab = state.project.walls[0]?.id || 'overview';
+      state.selection = null;
+      state.syncSource = 'Из репозитория (обновлено)';
+      pushHistory();
+      updateSyncBadge();
+      renderAll();
+      requestAnimationFrame(() => fitWallToView(getActiveWall()));
+      toast('Данные обновлены из ./data/project.json', 'success');
+    } catch (err) {
+      toast('Не удалось загрузить ./data/project.json', 'error');
+    }
+  }
+
   async function initProjectData() {
     loadCloudConfig();
 
@@ -2866,6 +2890,10 @@
         </div>
         <div class="backup-list">${localBackupsHtml}</div>
       </div>
+      <div style="border-top:1px solid var(--border);padding-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <span class="panel-hint">Сбросить локальные правки и перечитать шаблон репозитория:</span>
+        <button id="mc-reset-repo" type="button" class="btn btn-xs">Сбросить кэш (project.json)</button>
+      </div>
     `, (body) => {
       const modalCard = body.closest('.modal-card');
       modalCard?.classList.add('modal-card-wide');
@@ -2933,8 +2961,9 @@
         }
       });
 
-      body.querySelector('#mc-load-cloud-backups').addEventListener('click', async () => {
+      const loadCloudBackupsList = async () => {
         readFields();
+        if (!state.cloud.webAppUrl) return;
         const box = body.querySelector('#mc-cloud-backups-list');
         box.innerHTML = '<div class="panel-hint">Загрузка...</div>';
         try {
@@ -2969,6 +2998,16 @@
         } catch (err) {
           box.innerHTML = `<div class="panel-hint">Ошибка: ${escapeHtml(err.message)}</div>`;
         }
+      };
+
+      body.querySelector('#mc-load-cloud-backups').addEventListener('click', loadCloudBackupsList);
+      if (state.cloud.webAppUrl) {
+        loadCloudBackupsList();
+      }
+
+      body.querySelector('#mc-reset-repo').addEventListener('click', async () => {
+        await resetFromRepo();
+        closeModal();
       });
 
       body.querySelector('#mc-local-backup-now').addEventListener('click', () => {
@@ -3410,30 +3449,7 @@
       }
     });
 
-    // Refresh from repo
-    dom.btnRefreshRepo.addEventListener('click', async () => {
-      if (localStorage.getItem(STORAGE_KEY) && !confirm('Сбросить локальные изменения и загрузить свежий ./data/project.json с сервера?')) {
-        return;
-      }
-      localStorage.removeItem(STORAGE_KEY);
-      if (window.location.hash.startsWith('#state=')) {
-        history.replaceState(null, '', window.location.pathname + window.location.search);
-      }
-      try {
-        const repoJson = await fetchRepoProject();
-        state.project = normalizeProject(repoJson);
-        state.activeTab = state.project.walls[0]?.id || 'overview';
-        state.selection = null;
-        state.syncSource = 'Из репозитория (обновлено)';
-        pushHistory();
-        updateSyncBadge();
-        renderAll();
-        requestAnimationFrame(() => fitWallToView(getActiveWall()));
-        toast('Данные обновлены из ./data/project.json', 'success');
-      } catch (err) {
-        toast('Не удалось загрузить ./data/project.json', 'error');
-      }
-    });
+    dom.btnRefreshRepo?.addEventListener('click', resetFromRepo);
 
     // Copy shareable link (#state=...)
     dom.btnCopyLink.addEventListener('click', async () => {
